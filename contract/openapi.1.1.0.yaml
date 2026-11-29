@@ -1,0 +1,921 @@
+openapi: 3.0.0
+info:
+  title: Steronix integrations API
+  description: |-
+    Open the relays of one Steronix device and read its state, for an
+    integration such as Home Assistant (FEAT-025, ADR-0062).
+
+    **Authentication.** Every request carries `Authorization: Bearer
+    <credential>`. Today the credential is an integration token that a user
+    who manages the device's integrations (today its owner) creates on
+    Controls → Integrations in the portal; it is shown to them once. Treat it
+    as an opaque string and do not check its shape: later kinds of credential
+    (OAuth device linking) use the same header and the same operations.
+
+    **What a credential may do.** It belongs to the user who created it and is
+    for one device. It reads that device and opens the relays it was given,
+    nothing else; there is no device id in any path. It ends at its expiry,
+    when it is revoked, when the device's ownership changes, and when its
+    creator's account is deleted. Every request is checked, so the first
+    request after it ended is refused.
+
+    **Answers from the edge.** The edge in front of this API checks the
+    credential before the backend sees the request:
+    - 401 for a missing, malformed, unknown, expired or revoked credential, or
+      one that no longer has a grant. It is the same answer in the problem
+      format whether the edge or the backend gives it; a client cannot tell
+      these cases apart.
+    - 503 in the problem format when the credential cannot be checked now.
+    - 429 from the edge's flood brake, when one client address sends far more
+      requests than an integration ever does. This 429 has a `Retry-After`
+      header and **no body**. A 429 from the backend (over a limit of the
+      credential) has `Retry-After` and a problem body. Treat every 429 alike,
+      from the status and `Retry-After`, with or without a body.
+
+    **Errors** are RFC 9457 problem bodies; tell them apart by `code`. The
+    backend sends them as `application/json`, the edge as
+    `application/problem+json`: read both as JSON.
+
+    **HTTPS only.** Send the credential only to an `https://` base URL: a
+    redirect from `http://` comes after the credential was already sent.
+  version: 1.1.0
+tags:
+  - name: Integrations
+paths:
+  /device:
+    get:
+      operationId: DeviceApi_read
+      description: |-
+        The device and its state.
+
+        **Long polling (since 1.1.0).** Every 200 answer carries an `ETag` over
+        the state a client shows: name, model, firmware, online, inputs and
+        relays, not `lastSeenAt`. Send it back in `If-None-Match`:
+        - with `wait` (1-30 s): the answer comes at once when the state differs
+          from that ETag; otherwise as soon as it changes (200 with the new
+          state and ETag), at the latest after `wait` seconds as
+          `304 Not Modified` with the same ETag. Ask again right after each
+          answer.
+        - without `wait`: an ordinary conditional read, answered at once, 304
+          when the state still matches.
+        `wait` without `If-None-Match` is answered at once.
+
+        Before a request that waited answers, the credential is checked
+        again: when it ended during the wait (revoked, expired, the device's
+        ownership changed, its creator's account was deleted) the answer is
+        401, the same as for an unknown credential, not the state or a 304.
+
+        **Limits.** Answers given at once count against the credential's read
+        limit (12 a minute today); answers that waited do not. A credential
+        may hold at most 2 waiting requests; a third is 429. Without long
+        polling, read no more often than every 5 s.
+        - 400: `wait` outside 1-30.
+        - 401: the credential is missing, unknown or has ended (from the edge
+          or the backend, the same answer).
+        - 429: over a limit, or the edge's flood brake (no body).
+        - 503: integrations are switched off, or the credential cannot be
+          checked now.
+      parameters:
+        - name: wait
+          in: query
+          required: false
+          description: Seconds to wait for a change, 1-30; used with If-None-Match
+          schema:
+            type: integer
+            format: int32
+            minimum: 1
+            maximum: 30
+          explode: false
+        - name: If-None-Match
+          in: header
+          required: false
+          description: The ETag of the state the client has, as it was received
+          schema:
+            type: string
+      responses:
+        '200':
+          description: The request has succeeded.
+          headers:
+            ETag:
+              required: true
+              description: Opaque version of the state, quoted (RFC 9110); send it back unchanged in If-None-Match
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Device'
+        '304':
+          description: The client has made a conditional request and the resource has not been modified.
+          headers:
+            ETag:
+              required: true
+              schema:
+                type: string
+        '400':
+          description: The request does not match the contract
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problems.BadRequestProblem'
+        '401':
+          description: |-
+            The credential is missing, malformed, unknown, expired or revoked, or it
+            no longer has a grant (the device's ownership changed, its creator's
+            account was deleted). Every case is the same answer, and it may come from
+            the edge (before the backend) or from the backend in the same format. A
+            request that waited on GET /device answers 401 when the credential ended
+            during the wait.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problems.UnauthorizedProblem'
+        '429':
+          description: |-
+            Too many requests; nothing was sent to the device. From the backend: over
+            a limit of the credential or the device, with this problem body. From the
+            edge's flood brake (too many requests from one client address): only the
+            status and Retry-After, with no body. Treat both alike. Limit values are
+            never shown.
+          headers:
+            Retry-After:
+              required: false
+              description: Seconds until another request is allowed; sent by the backend and by the edge
+              schema:
+                type: integer
+                format: int32
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problems.TooManyRequestsProblem'
+        '503':
+          description: |-
+            Integrations are switched off on the platform, or the credential cannot be
+            checked now (the edge or a service behind it is unavailable). Nothing was
+            done; try again later.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problems.ServiceUnavailableProblem'
+      tags:
+        - Integrations
+  /relays/{relay}/open:
+    post:
+      operationId: Relays_open
+      description: |-
+        Open a relay now and wait for the device's answer, up to the open
+        timeout (10 s).
+        - 200: the device opened the relay.
+        - 400: the body or Idempotency-Key does not match the contract.
+        - 401: the credential is missing, unknown or has ended (from the edge
+          or the backend, the same answer). Nothing was sent.
+        - 403 RELAY_NOT_ALLOWED: the credential may not open this relay.
+          Nothing was sent.
+        - 409 DEVICE_OFFLINE: the device is offline; nothing was sent. Opens
+          are never queued.
+        - 409 RELAY_BLOCKED: the device refused the open because the relay
+          schedule or the manual lock holds the relay.
+        - 429 with Retry-After: over a limit (one open per credential and
+          relay every 2 s, 60 per credential per hour, and the device's hourly
+          budget shared with the portal), with a problem body; or the edge's
+          flood brake, without a body. Nothing was sent.
+        - 503: integrations are switched off on the platform, or the
+          credential cannot be checked now. Nothing was sent.
+        - 504 NO_ANSWER: the open was sent but no answer came; whether it
+          opened is unknown.
+
+        The server never retries an open, and a client must not retry one
+        automatically: only a new press opens again. Idempotency-Key: a
+        request of the same credential with the same key within 60 s gets the
+        first request's answer (waiting for it if still pending) and sends
+        nothing to the device. The same key after 60 s is a new open.
+      parameters:
+        - name: relay
+          in: path
+          required: true
+          description: 1 or 2
+          schema:
+            type: integer
+            format: int32
+            minimum: 1
+            maximum: 2
+        - name: Idempotency-Key
+          in: header
+          required: false
+          description: '1-64 characters of A-Z a-z 0-9 . _ : - ; a new random value per button press'
+          schema:
+            type: string
+            pattern: ^[A-Za-z0-9._:-]{1,64}$
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OpenResult'
+        '400':
+          description: The request does not match the contract
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problems.BadRequestProblem'
+        '401':
+          description: |-
+            The credential is missing, malformed, unknown, expired or revoked, or it
+            no longer has a grant (the device's ownership changed, its creator's
+            account was deleted). Every case is the same answer, and it may come from
+            the edge (before the backend) or from the backend in the same format. A
+            request that waited on GET /device answers 401 when the credential ended
+            during the wait.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problems.UnauthorizedProblem'
+        '403':
+          description: The token may not open this relay
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problems.RelayNotAllowedProblem'
+        '409':
+          description: |-
+            DEVICE_OFFLINE: the device is offline; nothing was sent to it.
+            RELAY_BLOCKED: the device refused the open because the relay schedule or
+            the manual lock holds the relay (logged 441 or 451).
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - $ref: '#/components/schemas/Problems.DeviceOfflineProblem'
+                  - $ref: '#/components/schemas/Problems.RelayBlockedProblem'
+        '429':
+          description: |-
+            Too many requests; nothing was sent to the device. From the backend: over
+            a limit of the credential or the device, with this problem body. From the
+            edge's flood brake (too many requests from one client address): only the
+            status and Retry-After, with no body. Treat both alike. Limit values are
+            never shown.
+          headers:
+            Retry-After:
+              required: false
+              description: Seconds until another request is allowed; sent by the backend and by the edge
+              schema:
+                type: integer
+                format: int32
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problems.TooManyRequestsProblem'
+        '503':
+          description: |-
+            Integrations are switched off on the platform, or the credential cannot be
+            checked now (the edge or a service behind it is unavailable). Nothing was
+            done; try again later.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problems.ServiceUnavailableProblem'
+        '504':
+          description: |-
+            The open was sent but the device did not answer within the open timeout
+            (10 s). Whether the relay opened is unknown; do not retry automatically.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problems.NoAnswerProblem'
+      tags:
+        - Integrations
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OpenRequest'
+  /token:
+    get:
+      operationId: Token_read
+      description: |-
+        The credential's name, device, relays and expiry. Used to check a
+        credential when it is pasted, and on re-authentication.
+        - 401: the credential is missing, unknown or has ended (from the edge
+          or the backend, the same answer).
+        - 429: over a limit, or the edge's flood brake (no body).
+        - 503: integrations are switched off, or the credential cannot be
+          checked now.
+      parameters: []
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TokenInfo'
+        '401':
+          description: |-
+            The credential is missing, malformed, unknown, expired or revoked, or it
+            no longer has a grant (the device's ownership changed, its creator's
+            account was deleted). Every case is the same answer, and it may come from
+            the edge (before the backend) or from the backend in the same format. A
+            request that waited on GET /device answers 401 when the credential ended
+            during the wait.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problems.UnauthorizedProblem'
+        '429':
+          description: |-
+            Too many requests; nothing was sent to the device. From the backend: over
+            a limit of the credential or the device, with this problem body. From the
+            edge's flood brake (too many requests from one client address): only the
+            status and Retry-After, with no body. Treat both alike. Limit values are
+            never shown.
+          headers:
+            Retry-After:
+              required: false
+              description: Seconds until another request is allowed; sent by the backend and by the edge
+              schema:
+                type: integer
+                format: int32
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problems.TooManyRequestsProblem'
+        '503':
+          description: |-
+            Integrations are switched off on the platform, or the credential cannot be
+            checked now (the edge or a service behind it is unavailable). Nothing was
+            done; try again later.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problems.ServiceUnavailableProblem'
+      tags:
+        - Integrations
+security:
+  - BearerAuth: []
+components:
+  schemas:
+    Actor:
+      type: object
+      required:
+        - type
+      properties:
+        type:
+          $ref: '#/components/schemas/ActorType'
+        id:
+          type: string
+          maxLength: 128
+          description: The integration's id of the user
+        name:
+          type: string
+          maxLength: 128
+          description: The user's display name
+        login:
+          type: string
+          maxLength: 128
+          description: The user's login, e.g. a Home Assistant username (often an e-mail)
+      description: |-
+        The actor the integration reports. It is not verified: the location log
+        shows it as reported ("HA: " + login, else name, else "automation"), and
+        its truthfulness is the integration administrator's responsibility.
+        Strings are trimmed; longer than 128 characters is 400.
+      example:
+        type: user
+        id: 8d1f7c3b2a6e4f0d9c5b1a2e3f4d5c6b
+        name: Ivan
+        login: ivan@example.com
+    ActorType:
+      type: string
+      enum:
+        - user
+        - automation
+        - unknown
+      description: Who triggered the open, as the integration knows it
+    Device:
+      type: object
+      required:
+        - id
+        - serial
+        - name
+        - online
+        - relays
+        - inputs
+      properties:
+        id:
+          type: string
+        serial:
+          type: string
+          pattern: ^[0-9]{9}$
+          description: 9-digit serial; the first 3 digits are the model
+        name:
+          type: string
+        model:
+          type: string
+          description: 'Model: the first 3 digits of the serial'
+        modelName:
+          type: string
+          description: Model name from the catalogue; absent for an unknown model
+        firmwareVersion:
+          type: string
+          description: Firmware version the device last reported
+        online:
+          type: boolean
+          description: True when the device is connected now. Opens are refused while it is false.
+        lastSeenAt:
+          type: string
+          format: date-time
+          description: When the device was last heard from; absent until it reports
+        in1:
+          type: boolean
+          description: Input 1 state, as inputs[0].active; absent until the device reports it
+        in2:
+          type: boolean
+          description: Input 2 state, as inputs[1].active; absent until the device reports it
+        relays:
+          type: array
+          items:
+            $ref: '#/components/schemas/Relay'
+          description: Both relays, ascending
+        inputs:
+          type: array
+          items:
+            $ref: '#/components/schemas/Input'
+          description: |-
+            Both inputs, ascending, always listed, with their portal names (since
+            1.1.0). in1 / in2 stay for 1.0 clients.
+      description: The credential's device and its current state
+      example:
+        id: d290f1ee-6c54-4b01-90e6-d701748f0851
+        serial: '310000001'
+        name: Main gate
+        model: '310'
+        modelName: Steronix Pro
+        firmwareVersion: 2.7.3
+        online: true
+        lastSeenAt: '2026-11-25T18:42:00Z'
+        in1: false
+        in2: true
+        relays:
+          - number: 1
+            name: Gate
+            allowed: true
+          - number: 2
+            allowed: false
+        inputs:
+          - number: 1
+            name: Gate closed
+            active: false
+          - number: 2
+            active: true
+    Input:
+      type: object
+      required:
+        - number
+      properties:
+        number:
+          type: integer
+          format: int32
+          minimum: 1
+          maximum: 2
+          description: 1 or 2
+        name:
+          type: string
+          description: The input's name on the portal; absent = no name (show "In 1" / "In 2")
+        active:
+          type: boolean
+          description: |-
+            True when the device reports the input active: the pin is pulled low,
+            a closed contact on the board's pull-up input. Absent until the
+            device has reported it. What a closed contact means for the gate is
+            the client's setting.
+      description: One input of the device (since 1.1.0)
+    IntegrationKind:
+      type: string
+      enum:
+        - home_assistant
+      description: The system a credential is for. Only Home Assistant today.
+    OpenRequest:
+      type: object
+      required:
+        - actor
+      properties:
+        actor:
+          $ref: '#/components/schemas/Actor'
+      description: Open a relay
+    OpenResult:
+      type: object
+      required:
+        - result
+        - openNumber
+        - relay
+      properties:
+        result:
+          type: string
+          enum:
+            - opened
+        openNumber:
+          type: integer
+          format: int64
+          description: "The open number: the identifier of the access event in the device's log"
+        relay:
+          type: integer
+          format: int32
+      description: The relay opened
+    Problems.BadRequestProblem:
+      type: object
+      required:
+        - type
+        - status
+        - title
+        - detail
+        - timestamp
+        - code
+      properties:
+        type:
+          type: string
+          enum:
+            - https://docs.evo-lab.cloud/api/problems/bad-request
+          description: A URI reference that identifies the problem type
+        status:
+          type: integer
+          format: int32
+          description: The HTTP status code of this response
+        title:
+          type: string
+          enum:
+            - Bad Request
+          description: A short, human-readable summary of the problem type
+        detail:
+          type: string
+          description: A human-readable explanation of this occurrence
+        instance:
+          type: string
+          description: The request path
+        timestamp:
+          type: integer
+          format: int64
+          description: Unix time (seconds) when the problem was generated
+        code:
+          type: string
+          enum:
+            - VALIDATION_ERROR
+          description: The application error code
+      description: RFC 9457 problem with a literal type, title and application code
+    Problems.DeviceOfflineProblem:
+      type: object
+      required:
+        - type
+        - status
+        - title
+        - detail
+        - timestamp
+        - code
+      properties:
+        type:
+          type: string
+          enum:
+            - https://docs.evo-lab.cloud/api/problems/device-offline
+          description: A URI reference that identifies the problem type
+        status:
+          type: integer
+          format: int32
+          description: The HTTP status code of this response
+        title:
+          type: string
+          enum:
+            - Device Offline
+          description: A short, human-readable summary of the problem type
+        detail:
+          type: string
+          description: A human-readable explanation of this occurrence
+        instance:
+          type: string
+          description: The request path
+        timestamp:
+          type: integer
+          format: int64
+          description: Unix time (seconds) when the problem was generated
+        code:
+          type: string
+          enum:
+            - DEVICE_OFFLINE
+          description: The application error code
+      description: RFC 9457 problem with a literal type, title and application code
+    Problems.NoAnswerProblem:
+      type: object
+      required:
+        - type
+        - status
+        - title
+        - detail
+        - timestamp
+        - code
+      properties:
+        type:
+          type: string
+          enum:
+            - https://docs.evo-lab.cloud/api/problems/no-answer
+          description: A URI reference that identifies the problem type
+        status:
+          type: integer
+          format: int32
+          description: The HTTP status code of this response
+        title:
+          type: string
+          enum:
+            - No Answer
+          description: A short, human-readable summary of the problem type
+        detail:
+          type: string
+          description: A human-readable explanation of this occurrence
+        instance:
+          type: string
+          description: The request path
+        timestamp:
+          type: integer
+          format: int64
+          description: Unix time (seconds) when the problem was generated
+        code:
+          type: string
+          enum:
+            - NO_ANSWER
+          description: The application error code
+      description: RFC 9457 problem with a literal type, title and application code
+    Problems.RelayBlockedProblem:
+      type: object
+      required:
+        - type
+        - status
+        - title
+        - detail
+        - timestamp
+        - code
+      properties:
+        type:
+          type: string
+          enum:
+            - https://docs.evo-lab.cloud/api/problems/relay-blocked
+          description: A URI reference that identifies the problem type
+        status:
+          type: integer
+          format: int32
+          description: The HTTP status code of this response
+        title:
+          type: string
+          enum:
+            - Relay Blocked
+          description: A short, human-readable summary of the problem type
+        detail:
+          type: string
+          description: A human-readable explanation of this occurrence
+        instance:
+          type: string
+          description: The request path
+        timestamp:
+          type: integer
+          format: int64
+          description: Unix time (seconds) when the problem was generated
+        code:
+          type: string
+          enum:
+            - RELAY_BLOCKED
+          description: The application error code
+      description: RFC 9457 problem with a literal type, title and application code
+    Problems.RelayNotAllowedProblem:
+      type: object
+      required:
+        - type
+        - status
+        - title
+        - detail
+        - timestamp
+        - code
+      properties:
+        type:
+          type: string
+          enum:
+            - https://docs.evo-lab.cloud/api/problems/relay-not-allowed
+          description: A URI reference that identifies the problem type
+        status:
+          type: integer
+          format: int32
+          description: The HTTP status code of this response
+        title:
+          type: string
+          enum:
+            - Relay Not Allowed
+          description: A short, human-readable summary of the problem type
+        detail:
+          type: string
+          description: A human-readable explanation of this occurrence
+        instance:
+          type: string
+          description: The request path
+        timestamp:
+          type: integer
+          format: int64
+          description: Unix time (seconds) when the problem was generated
+        code:
+          type: string
+          enum:
+            - RELAY_NOT_ALLOWED
+          description: The application error code
+      description: RFC 9457 problem with a literal type, title and application code
+    Problems.ServiceUnavailableProblem:
+      type: object
+      required:
+        - type
+        - status
+        - title
+        - detail
+        - timestamp
+        - code
+      properties:
+        type:
+          type: string
+          enum:
+            - https://docs.evo-lab.cloud/api/problems/service-unavailable
+          description: A URI reference that identifies the problem type
+        status:
+          type: integer
+          format: int32
+          description: The HTTP status code of this response
+        title:
+          type: string
+          enum:
+            - Service Unavailable
+          description: A short, human-readable summary of the problem type
+        detail:
+          type: string
+          description: A human-readable explanation of this occurrence
+        instance:
+          type: string
+          description: The request path
+        timestamp:
+          type: integer
+          format: int64
+          description: Unix time (seconds) when the problem was generated
+        code:
+          type: string
+          enum:
+            - SERVICE_UNAVAILABLE
+          description: The application error code
+      description: RFC 9457 problem with a literal type, title and application code
+    Problems.TooManyRequestsProblem:
+      type: object
+      required:
+        - type
+        - status
+        - title
+        - detail
+        - timestamp
+        - code
+      properties:
+        type:
+          type: string
+          enum:
+            - https://docs.evo-lab.cloud/api/problems/too-many-requests
+          description: A URI reference that identifies the problem type
+        status:
+          type: integer
+          format: int32
+          description: The HTTP status code of this response
+        title:
+          type: string
+          enum:
+            - Too Many Requests
+          description: A short, human-readable summary of the problem type
+        detail:
+          type: string
+          description: A human-readable explanation of this occurrence
+        instance:
+          type: string
+          description: The request path
+        timestamp:
+          type: integer
+          format: int64
+          description: Unix time (seconds) when the problem was generated
+        code:
+          type: string
+          enum:
+            - TOO_MANY_REQUESTS
+          description: The application error code
+      description: RFC 9457 problem with a literal type, title and application code
+    Problems.UnauthorizedProblem:
+      type: object
+      required:
+        - type
+        - status
+        - title
+        - detail
+        - timestamp
+        - code
+      properties:
+        type:
+          type: string
+          enum:
+            - https://docs.evo-lab.cloud/api/problems/unauthorized
+          description: A URI reference that identifies the problem type
+        status:
+          type: integer
+          format: int32
+          description: The HTTP status code of this response
+        title:
+          type: string
+          enum:
+            - Unauthorized
+          description: A short, human-readable summary of the problem type
+        detail:
+          type: string
+          description: A human-readable explanation of this occurrence
+        instance:
+          type: string
+          description: The request path
+        timestamp:
+          type: integer
+          format: int64
+          description: Unix time (seconds) when the problem was generated
+        code:
+          type: string
+          enum:
+            - UNAUTHORIZED
+          description: The application error code
+      description: RFC 9457 problem with a literal type, title and application code
+    Relay:
+      type: object
+      required:
+        - number
+        - allowed
+      properties:
+        number:
+          type: integer
+          format: int32
+          minimum: 1
+          maximum: 2
+          description: 1 or 2
+        name:
+          type: string
+          description: The relay's name on the portal; absent = no name (show "Relay 1" / "Relay 2")
+        allowed:
+          type: boolean
+          description: True when this credential may open the relay
+      description: One relay of the device
+    TokenInfo:
+      type: object
+      required:
+        - id
+        - name
+        - kind
+        - deviceId
+        - relays
+      properties:
+        id:
+          type: string
+          description: The credential's id; stable for the credential's life
+        name:
+          type: string
+          description: The name its creator gave it in the portal
+        kind:
+          $ref: '#/components/schemas/IntegrationKind'
+        deviceId:
+          type: string
+          description: The device the credential is for; one config entry per device
+        relays:
+          type: array
+          items:
+            type: integer
+            format: int32
+          description: Relays the credential may open, ascending
+        expiresAt:
+          type: string
+          format: date-time
+          description: When the credential stops working; absent = no expiry
+      description: The credential used for the request
+      example:
+        id: 5b0f3c2e-8a71-4d2f-9c11-0e7a6b5d4c3f
+        name: HA home
+        kind: home_assistant
+        deviceId: d290f1ee-6c54-4b01-90e6-d701748f0851
+        relays:
+          - 1
+          - 2
+        expiresAt: '2026-12-25T10:00:00Z'
+    Versions:
+      type: string
+      enum:
+        - 1.0.0
+        - 1.1.0
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: Bearer
+servers:
+  - url: https://dev.evo-lab.cloud/api/integrations/v1
+    description: Dev server
+    variables: {}
+  - url: https://stage.evo-lab.cloud/api/integrations/v1
+    description: Stage server
+    variables: {}
+  - url: https://evo-lab.cloud/api/integrations/v1
+    description: Production server
+    variables: {}
